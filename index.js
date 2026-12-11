@@ -1,4 +1,6 @@
 import http from 'http';
+import https from 'https';
+import crypto from 'crypto';
 import { WebSocketServer } from 'ws';
 
 /**
@@ -10,6 +12,101 @@ import { WebSocketServer } from 'ws';
  */
 
 const PORT = Number(process.env.PORT || 8080);
+
+/* ------------------------------------------------------------------------
+ * Usage stats (in memory; served on GET /stats and logged to the console).
+ * Players are counted by a salted SHA-256 hash of their IP — raw IPs are
+ * never stored. Counters reset when the process restarts or redeploys,
+ * so a daily summary line is also written to the logs.
+ * ---------------------------------------------------------------------- */
+const STATS_SALT = crypto.randomBytes(16).toString('hex');
+const STATS_KEEP_DAYS = 30;
+const serverStartedAt = new Date();
+const stats = {
+  totals: { connections: 0, matches: 0, humansInMatches: 0, quick: 0, private: 0, joins: 0, scores: 0, leaderboardViews: 0 },
+  players: new Set(),
+  peakOnline: 0,
+  days: new Map(), // 'YYYY-MM-DD' (UTC) -> day bucket
+};
+
+function dayKey(d = new Date()) {
+  return d.toISOString().slice(0, 10);
+}
+
+function today() {
+  const key = dayKey();
+  let day = stats.days.get(key);
+  if (!day) {
+    const prevKey = [...stats.days.keys()].pop();
+    if (prevKey) logDaySummary(prevKey);
+    day = { connections: 0, matches: 0, humansInMatches: 0, quick: 0, private: 0, joins: 0, scores: 0, leaderboardViews: 0, players: new Set(), peakOnline: 0 };
+    stats.days.set(key, day);
+    while (stats.days.size > STATS_KEEP_DAYS) stats.days.delete(stats.days.keys().next().value);
+  }
+  return day;
+}
+
+function hashClient(req) {
+  const fwd = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = fwd || req?.socket?.remoteAddress || 'unknown';
+  return crypto.createHash('sha256').update(STATS_SALT + ip).digest('hex').slice(0, 16);
+}
+
+function track(field, req, amount = 1) {
+  const day = today();
+  stats.totals[field] += amount;
+  day[field] += amount;
+  if (req) {
+    const id = hashClient(req);
+    stats.players.add(id);
+    day.players.add(id);
+  }
+}
+
+function onlineNow() {
+  return wss ? [...wss.clients].filter((c) => c.readyState === 1).length : 0;
+}
+
+function trackOnline() {
+  const n = onlineNow();
+  const day = today();
+  if (n > stats.peakOnline) stats.peakOnline = n;
+  if (n > day.peakOnline) day.peakOnline = n;
+}
+
+function dayView(key, d) {
+  return {
+    date: key, uniquePlayers: d.players.size, connections: d.connections, matches: d.matches,
+    humansInMatches: d.humansInMatches, quickMatchSearches: d.quick, privateRoomsCreated: d.private,
+    privateRoomJoins: d.joins, scoresSubmitted: d.scores, leaderboardViews: d.leaderboardViews, peakOnline: d.peakOnline,
+  };
+}
+
+function logDaySummary(key) {
+  const d = stats.days.get(key);
+  if (!d) return;
+  console.log(`[stats] ${JSON.stringify(dayView(key, d))}`);
+}
+
+function statsPayload() {
+  today();
+  const days = [...stats.days.entries()].reverse().map(([k, d]) => dayView(k, d));
+  return {
+    status: 'ok',
+    serverStartedAt: serverStartedAt.toISOString(),
+    uptimeHours: Math.round(((Date.now() - serverStartedAt.getTime()) / 36e5) * 10) / 10,
+    now: { onlinePlayers: onlineNow(), activeRooms: rooms.size, matchesInProgress: [...rooms.values()].filter((r) => r.started).length },
+    sinceStart: {
+      uniquePlayers: stats.players.size, connections: stats.totals.connections, matches: stats.totals.matches,
+      humansInMatches: stats.totals.humansInMatches, quickMatchSearches: stats.totals.quick,
+      privateRoomsCreated: stats.totals.private, privateRoomJoins: stats.totals.joins,
+      scoresSubmitted: stats.totals.scores, leaderboardViews: stats.totals.leaderboardViews,
+      leaderboardPlayers: leaderboardMap.size, peakOnline: stats.peakOnline,
+    },
+    days,
+    note: 'Counters are in memory and reset on restart/redeploy; daily summaries are also written to the server logs.',
+  };
+}
 const TICK_HZ = 20;
 const TICK_DT = 1 / TICK_HZ;
 const ROUND_DURATION = 90;
@@ -162,6 +259,8 @@ class Room {
   }
 
   startMatch() {
+    track('matches');
+    track('humansInMatches', null, this.clients.size);
     this.started = true;
     this.autoStartTimer = null;
     this.roundNumber = 1;
@@ -704,7 +803,13 @@ const httpServer = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (url.pathname === '/stats' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(statsPayload(), null, 2));
+    return;
+  }
   if (url.pathname === '/leaderboard' && req.method === 'GET') {
+    track('leaderboardViews', req);
     const country = url.searchParams.get('country');
     let entries = [...leaderboardMap.values()];
     if (country) entries = entries.filter((e) => e.country === country);
@@ -715,6 +820,7 @@ const httpServer = http.createServer((req, res) => {
   }
 
   if (url.pathname === '/score' && req.method === 'POST') {
+    track('scores', req);
     let body = '';
     req.on('data', (chunk) => { body += chunk; if (body.length > 4096) req.destroy(); });
     req.on('end', () => {
@@ -739,16 +845,19 @@ const httpServer = http.createServer((req, res) => {
   }
 
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ status: 'ok', version: '2.9', game: 'Ice Bump: Push Party Online', activeRooms: rooms.size }));
+  res.end(JSON.stringify({ status: 'ok', version: '2.10', game: 'Ice Bump: Push Party Online', activeRooms: rooms.size }));
 });
 
 const wss = new WebSocketServer({ server: httpServer });
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  track('connections', req);
+  trackOnline();
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'quick') {
+        track('quick');
         const myLvl = Math.max(1, Math.min(50, Number(msg.level) || 1));
         // Match with an open global room within ±6 levels!
         let target = [...rooms.values()].find(
@@ -761,11 +870,13 @@ wss.on('connection', (ws) => {
         }
         target.addClient(ws, msg);
       } else if (msg.type === 'create') {
+        track('private');
         const code = makeRoomCode();
         const room = new Room(code, 'private', msg.arenaId, msg.biome, msg.difficulty, msg.targetWins, msg.level);
         rooms.set(code, room);
         room.addClient(ws, msg);
       } else if (msg.type === 'join') {
+        track('joins');
         const code = String(msg.roomCode || '').toUpperCase();
         const room = rooms.get(code);
         if (!room || room.started || room.clients.size >= 4) {
@@ -800,5 +911,27 @@ setInterval(() => {
 }, 1000 / TICK_HZ);
 
 httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`❄️ Ice Bump v2.0 Server listening on port ${PORT}`);
+  console.log(`❄️ Ice Bump v2.10 Server listening on port ${PORT}`);
 });
+
+// Hourly one-line usage summary in the logs (only when something happened today).
+setInterval(() => {
+  const key = dayKey();
+  const d = stats.days.get(key);
+  if (d && (d.connections || d.leaderboardViews || d.scores)) logDaySummary(key);
+}, 60 * 60 * 1000);
+
+/* Keep-alive: Render free instances spin down after ~15 min without inbound
+ * traffic, which drops every room and the in-memory leaderboard. Ping our own
+ * public URL every 10 minutes so it stays awake. Render sets RENDER_EXTERNAL_URL;
+ * set KEEP_ALIVE=off to disable. */
+const KEEP_ALIVE_URL = process.env.RENDER_EXTERNAL_URL;
+if (KEEP_ALIVE_URL && process.env.KEEP_ALIVE !== 'off') {
+  const ping = () => {
+    https.get(KEEP_ALIVE_URL + '/', { headers: { 'User-Agent': 'ice-bump-keepalive' } }, (r) => r.resume())
+      .on('error', (err) => console.warn('[keep-alive] ping failed:', err.message));
+  };
+  setInterval(ping, 10 * 60 * 1000);
+  console.log('[keep-alive] pinging ' + KEEP_ALIVE_URL + ' every 10 minutes');
+}
+
